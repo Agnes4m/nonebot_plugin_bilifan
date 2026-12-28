@@ -68,10 +68,10 @@ def retry(tries=3, interval=1):
                         else:
                             raise e
                     if count > tries:
-                        log.error(f"API {urlparse(args[1]).path} 调用出现异常: {str(e)}")
+                        log.error(f"API {urlparse(args[1]).path} 调用出现异常: {type(e).__name__}")
                         raise e
                     else:
-                        # log.error(f"API {urlparse(args[1]).path} 调用出现异常: {str(e)}，重试中，第{count}次重试")
+                        # log.error(f"API {urlparse(args[1]).path} 调用出现异常: {type(e).__name__}，重试中，第{count}次重试")
                         await asyncio.sleep(interval)
                     func.isRetryable = True
                 else:
@@ -117,14 +117,32 @@ class BiliApi:
     from .user import BiliUser
 
     def __init__(self, u: BiliUser, s: ClientSession):
+        self.headers = dict(self.headers)
         self.u = u
         self.session = s
 
     def __check_response(self, resp: dict) -> dict:
-        logger.trace(resp)
-        if resp["code"] != 0 or ("mode_info" in resp["data"] and resp["message"] != ""):
-            logger.warning(BiliApiError(resp["code"], resp["message"]))
-        return resp["data"]
+        if not isinstance(resp, dict) or resp.get("code") != 0:
+            code = resp.get("code", -1) if isinstance(resp, dict) else -1
+            raise BiliApiError(code, f"B站请求失败（{code}）")
+        data = resp.get("data")
+        if isinstance(data, dict) and "mode_info" in data and resp.get("message") not in (None, "", "0"):
+            raise BiliApiError(-1, "互动结果未确认")
+        return data
+
+    async def medal_tasks(self, target_id):
+        """只读查询粉丝团任务，沿用本插件已有的账号登录方式。"""
+        url = "https://api.live.bilibili.com/xlive/app-ucenter/v1/fansMedal/GetActivatedMedalInfo"
+        params = SingableDict({
+            "access_key": self.u.access_key, "actionKey": "appkey",
+            "appkey": Crypto.APPKEY, "target_id": target_id, "ts": int(time.time()),
+        })
+        async with self.session.get(url, params=params.signed, headers=self.headers) as response:
+            response.raise_for_status()
+            data = self.__check_response(await response.json())
+        if not isinstance(data, dict):
+            raise BiliApiError(-1, "任务数据缺失")
+        return data
 
     @retry()
     async def __get(self, *args, **kwargs):
@@ -149,25 +167,24 @@ class BiliApi:
             "page": 1,
             "page_size": 50,
         }
-        first_flag = True
+        seen_pages = set()
         while True:
-            data = await self.__get(
-                url,
-                params=SingableDict(params).signed,
-                headers=self.headers,
-            )
-            if first_flag and data["special_list"]:
-                for item in data["special_list"]:
-                    # 强制把正在佩戴的牌子加入任务列表
-                    # 8月15日删除
-                    # item["medal"]["today_feed"] = 0
-                    yield item  # type: ignore
-                self.u.wearedMedal = data["special_list"][0]  # type: ignore
-                first_flag = False
-            for item in data["list"]:
-                yield item  # type: ignore
-            if not data["list"]:
+            data = await self.__get(url, params=SingableDict(params).signed, headers=self.headers)
+            if not isinstance(data, dict) or not isinstance(data.get("list"), list):
+                raise BiliApiError(-1, "勋章面板格式异常")
+            special = data.get("special_list") or []
+            if params["page"] == 1 and special:
+                self.u.wearedMedal = special[0]
+            items = data["list"]
+            for item in [*special, *items]:
+                yield item
+            pages = (data.get("page_info") or {}).get("total_page")
+            if not items or (isinstance(pages, int) and params["page"] >= pages):
                 break
+            marker = tuple(str((x.get("medal") or {}).get("target_id")) for x in items if isinstance(x, dict))
+            if marker in seen_pages:
+                raise BiliApiError(-1, "勋章面板重复分页")
+            seen_pages.add(marker)
             params["page"] += 1
 
     async def likeInteract(self, room_id: int):
@@ -505,6 +522,18 @@ class BiliApi:
             url, data=SingableDict(data).signed, headers=self.headers
         )
 
+    async def _group_request(self, url, **kwargs):
+        """应援团业务失败不计成功，避免重复提交签到。"""
+        async with self.session.get(url, **kwargs) as response:
+            if response.status != 200:
+                raise BiliApiError(response.status, "应援团请求失败")
+            result = await response.json()
+        if not isinstance(result, dict) or type(result.get("code")) is not int:
+            raise BiliApiError(-1, "应援团响应格式异常")
+        if result["code"] != 0:
+            raise BiliApiError(result["code"], "应援团请求未成功")
+        return result.get("data")
+
     async def getGroups(self):
         url = "https://api.vc.bilibili.com/link_group/v1/member/my_groups?build=0&mobi_app=web"
         params = {
@@ -513,15 +542,15 @@ class BiliApi:
             "appkey": Crypto.APPKEY,
             "ts": int(time.time()),
         }
-        list_msg = await self.__get(
+        list_msg = await self._group_request(
             url,
             params=SingableDict(params).signed,
             headers=self.headers,
         )
-        if list_msg:
-            list_m = list_msg["list"]
-            for group in list_m:
-                yield group
+        if not isinstance(list_msg, dict) or not isinstance(list_msg.get("list"), list):
+            raise BiliApiError(-1, "应援团列表格式异常")
+        for group in list_msg["list"]:
+            yield group
 
     async def signInGroups(self, group_id: int, owner_id: int):
         url = "https://api.vc.bilibili.com/link_setting/v1/link_setting/sign_in"
@@ -533,7 +562,7 @@ class BiliApi:
             "group_id": group_id,
             "owner_id": owner_id,
         }
-        return await self.__get(
+        return await self._group_request(
             url,
             params=SingableDict(params).signed,
             headers=self.headers,

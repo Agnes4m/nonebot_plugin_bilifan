@@ -52,8 +52,7 @@ detect-same-package = true
 extra-standard-library = ["typing_extensions"]
 split-on-trailing-comma = true
 
-[project.entry-points.nb]
-bootstrap = "nonebot_plugin_bilifan.plugin:install"
+
 
 
 

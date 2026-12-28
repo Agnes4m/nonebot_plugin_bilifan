@@ -1,6 +1,8 @@
+import asyncio
 import shutil
 from pathlib import Path
-from typing import List
+from nonebot.adapters import Message
+from nonebot.params import CommandArg
 
 # import aiohttp
 from nonebot import get_driver, on_command, require
@@ -12,13 +14,14 @@ from nonebot.plugin import PluginMetadata, inherit_supported_adapters
 
 from .login import draw_QR, get_tv_qrcode_url_and_auth_code, verify_login
 from .main import mains, read_yaml
+from .settings import ROOT, load_config, parse_schedule, reset_settings, save_config
 from .src import BiliUser  # noqa: F401
-from .utils import auto_cup, load_config, save_config
+from .utils import auto_cup
 
 try:
     require("nonebot_plugin_apscheduler")
     from nonebot_plugin_apscheduler import scheduler
-except BaseException:
+except ImportError:
     scheduler = None
 require("nonebot_plugin_alconna")
 from nonebot_plugin_alconna import UniMessage  # noqa: E402
@@ -33,11 +36,11 @@ logger.opt(colors=True).info(
 
 
 driver = get_driver()
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 __plugin_meta__ = PluginMetadata(
     name="bilifan",
     description="b站粉丝牌~",
-    usage="发送 开始刷牌子 即可",
+    usage="粉丝牌状态 / 粉丝牌任务 / 今日亲密度 / 粉丝牌报告 [页码] / 开始刷牌子",
     type="application",
     homepage="https://github.com/Agnes4m/nonebot_plugin_bilifan",
     supported_adapters=inherit_supported_adapters("nonebot_plugin_alconna"),
@@ -69,6 +72,8 @@ del_config = on_command(
     block=False,
     permission=SUPERUSER,
 )
+
+
 update_config = on_command(
     "bupdate_config",
     aliases={"b站更新配置", "更新插件配置"},
@@ -81,8 +86,7 @@ update_config = on_command(
 async def _(matcher: Matcher, event: Event):
     try:
         login_url, auth_code = await get_tv_qrcode_url_and_auth_code()
-    except Exception as e:
-        print(e)
+    except Exception:
         await matcher.finish("已超时，请稍后重试！")
     data_path = Path().joinpath(f"data/bilifan/{event.get_user_id()}")
     data_path.mkdir(parents=True, exist_ok=True)
@@ -109,9 +113,8 @@ async def _(matcher: Matcher, event: Event):
 
 @login_del.handle()
 async def _(matcher: Matcher, event: Event):
-    config = load_config()
-    msg_path = Path().joinpath(f"data/bilifan/{event.get_user_id()}/login_info.txt")
-    if msg_path.is_file() and event.get_user_id() in config:
+    config = await subscriptions(matcher)
+    if event.get_user_id() in config:
         del config[event.get_user_id()]
         save_config(config)
         logger.info(f"已删除{event.get_user_id()}的定时任务")
@@ -119,119 +122,142 @@ async def _(matcher: Matcher, event: Event):
         data_path = Path().joinpath(f"data/bilifan/{event.get_user_id()}")
         shutil.rmtree(data_path)
         await matcher.finish(f"已删除{event.get_user_id()}的所有登录信息")
-    except (FileNotFoundError, SystemExit):
+    except FileNotFoundError:
         await matcher.finish("你尚未登录，无法删除登录信息")
+
+
+async def send_report(matcher, result):
+    from .report import render
+
+    if result.mode == "粉丝牌报告" or len(result.text()) > 350:
+        sent = 0
+        try:
+            for image in await asyncio.to_thread(render, result):
+                await UniMessage.image(raw=image).send()
+                sent += 1
+            return
+        except Exception as exc:
+            logger.warning(f"报告图片不可用，切换文字：{type(exc).__name__}")
+            if sent:
+                await matcher.send("部分图片发送失败，以下是本页完整文字")
+    text = result.text()
+    for start in range(0, len(text), 1200):
+        await UniMessage.text(text[start:start + 1200]).send()
+
+
+def register_report(mode):
+    from .report import ReportError, query
+
+    command = on_command(mode, block=True)
+
+    @command.handle()
+    async def show(matcher: Matcher, event: Event, args: Message = CommandArg()):
+        arg = args.extract_plain_text().strip() or "1"
+        if not arg.isdecimal() or len(arg) > 6 or int(arg) == 0:
+            await matcher.finish(f"请输入正整数页码，例如 {mode} 2")
+        uid = event.get_user_id()
+        folder = ROOT / uid
+        if not uid or folder.parent != ROOT or uid in (".", "..") or not (folder / "login_info.txt").is_file():
+            await matcher.finish("请先发送【b站登录】")
+        try:
+            settings = await read_yaml(folder)
+        except (ValueError, OSError):
+            await matcher.finish("无法读取个人配置，请检查 users.yaml")
+        accounts = [u for u in settings.get("USERS", []) if isinstance(u, dict) and u.get("access_key")]
+        if not accounts:
+            await matcher.finish("没有可用账号，请重新登录")
+        for index, user in enumerate(accounts, 1):
+            try:
+                result = await query(user, mode, int(arg))
+            except Exception as exc:
+                logger.warning(f"勋章查询失败：{type(exc).__name__}")
+                hint = str(exc) if isinstance(exc, ReportError) else "查询失败，请检查登录或稍后再试"
+                await matcher.send(f"账号 {index}：{hint}")
+                continue
+            await send_report(matcher, result)
+
+    return command
+
+
+reports = [register_report(mode) for mode in ("粉丝牌状态", "粉丝牌任务", "今日亲密度", "粉丝牌报告")]
 
 
 @fan_once.handle()
 async def _(matcher: Matcher, event: Event):
-    data_path = Path().joinpath(f"data/bilifan/{event.get_user_id()}")
-    data_path.mkdir(parents=True, exist_ok=True)
-    msg_path = Path().joinpath(f"data/bilifan/{event.get_user_id()}/login_info.txt")
-    try:
-        if msg_path.is_file():
-            logger.info(msg_path)
-            users = await read_yaml(Path().joinpath("data/bilifan"))
-            watchinglive: int = users.get("WATCHINGLIVE", None)
-            await matcher.send(f"开始执行，预计将在粉丝牌数量*{watchinglive}分钟后完成~")
-        else:
-            logger.info(msg_path)
-            await matcher.finish("你尚未登录，请输入【b站登录】")
-        messageList: List[str] = await mains(msg_path.parent)
-        message_str = "\n".join(messageList)
-        await matcher.finish(message_str)
-    except (FileNotFoundError, SystemExit):
+    folder = ROOT / event.get_user_id()
+    if not (folder / "login_info.txt").is_file():
         await matcher.finish("你尚未登录，请输入【b站登录】")
+    await matcher.send("开始执行，结束后将重新查询勋章数据。")
+    await matcher.finish("\n".join(await mains(folder)))
+
+
+async def subscriptions(matcher: Matcher):
+    try:
+        return load_config()
+    except (OSError, ValueError):
+        await matcher.finish("无法读取 config.yaml，原文件已保留")
 
 
 @fan_auto.handle()
-async def _(matcher: Matcher, event: Event):
-    config = load_config()
-    group_id = event.get_session_id()
-
-    msg_path = Path().joinpath(f"data/bilifan/{event.get_user_id()}/login_info.txt")
-    if msg_path.is_file():
-        if event.get_user_id() in config:
-            users = await read_yaml(Path().joinpath("data/bilifan"))
-            cron = users.get("CRON", None)
-            try:
-                fields = cron.split(" ")
-                await matcher.finish(
-                    f"{event.get_user_id()}的定时任务已存在，将在每天{fields[1]}时{fields[0]}分后开始执行~",
-                )
-            except AttributeError:
-                await matcher.finish("定时格式不正确，请删除定时任务后重新设置")
-        else:
-            config[event.get_user_id()] = group_id
-            save_config(config)
-            users = await read_yaml(Path().joinpath("data/bilifan"))
-            cron = users.get("CRON", None)
-            try:
-                fields = cron.split(" ")
-                await matcher.finish(
-                    f"已增加{event.get_user_id()}的定时任务，将在每天{fields[1]}时{fields[0]}分后开始执行~",
-                )
-            except AttributeError:
-                await matcher.finish("定时格式不正确，无法设置定时任务")
-    else:
+async def subscribe(matcher: Matcher, event: Event):
+    uid = event.get_user_id()
+    if not (ROOT / uid / "login_info.txt").is_file():
         await matcher.finish("你尚未登录，请输入【b站登录】")
+    if scheduler is None:
+        await matcher.finish("定时任务插件未启用")
+    try:
+        trigger = await configure_schedule()
+    except (OSError, ValueError, TypeError):
+        await matcher.finish("定时配置无效，请检查 users.yaml")
+    mapping = await subscriptions(matcher)
+    existing = uid in mapping
+    if not existing:
+        mapping[uid] = event.get_session_id()
+        save_config(mapping)
+    await matcher.finish(
+        f"定时任务{'已存在' if existing else '已添加'}，执行计划 {trigger}"
+    )
 
 
 @del_only.handle()
-async def _(matcher: Matcher, event: Event):
-    config = load_config()
-    msg_path = Path().joinpath(f"data/bilifan/{event.get_user_id()}/login_info.txt")
-    if msg_path.is_file():
-        if event.get_user_id() in config:
-            del config[event.get_user_id()]
-            save_config(config)
-            await matcher.finish(f"已删除{event.get_user_id()}的定时任务")
-        else:
-            await matcher.finish(f"{event.get_user_id()}未设置定时任务")
+async def unsubscribe(matcher: Matcher, event: Event):
+    mapping = await subscriptions(matcher)
+    uid = event.get_user_id()
+    if uid not in mapping:
+        await matcher.finish("未设置定时任务")
+    del mapping[uid]
+    save_config(mapping)
+    await matcher.finish("已取消定时任务")
 
 
 @del_all.handle()
-async def _(matcher: Matcher):
-    msg_path = Path().joinpath("data/bilifan/config.yaml")
-    msg_path.unlink()
-    await matcher.finish("已删除全部定时刷牌子任务")
+async def unsubscribe_all(matcher: Matcher):
+    save_config({})
+    await matcher.finish("已清空全部定时任务")
+
+
+async def configure_schedule():
+    users = await read_yaml(ROOT)
+    trigger = parse_schedule(users.get("CRON"))
+    scheduler.add_job(
+        auto_cup, trigger, id="auto_cup", replace_existing=True, max_instances=1
+    )
+    return trigger
 
 
 @driver.on_bot_connect
-async def _():
-    users = await read_yaml(Path().joinpath("data/bilifan"))
-    cron = users.get("CRON", None)
-    try:
-        fields = cron.split(" ")
-    except AttributeError:
-        logger.error("定时格式不正确，不启用定时功能")
-        return
-    if scheduler is None:
-        logger.error("定时任务未启用，不启用定时功能")
-        return
-    try:
-        logger.info(f"定时任务已配置，将在每天{fields[1]}时{fields[0]}分后自动执行~")
-        scheduler.add_job(
-            auto_cup,
-            "cron",
-            hour=fields[1],
-            minute=fields[0],
-            id="auto_cup",
-        )
-    except Exception:
-        logger.warning("定时任务已存在")
+async def on_connect():
+    if scheduler is not None:
+        try:
+            await configure_schedule()
+        except Exception as exc:
+            logger.warning(f"定时任务配置失败: {type(exc).__name__}")
 
 
 @del_config.handle()
-async def _(matcher: Matcher, event: Event):
-    """删除配置文件"""
-    folder_path = Path().joinpath("data/bilifan")
-    if folder_path.exists():
-        # 删除文件夹及其所有内容
-        shutil.rmtree(folder_path)
-        print(f"已删除文件夹: {folder_path}")
-    else:
-        print(f"文件夹不存在: {folder_path}")
+async def reset(matcher: Matcher):
+    reset_settings()
+    await matcher.finish("已恢复默认配置并清空订阅，保留用户目录")
 
 
 @update_config.handle()

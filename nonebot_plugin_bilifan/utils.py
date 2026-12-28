@@ -1,65 +1,37 @@
 import asyncio
-import shutil
 from pathlib import Path
 
-import yaml
 from nonebot import get_bot
 
 # from nonebot.adapters import Bot
 from nonebot.log import logger
 
-from .main import mains, read_yaml
+from .main import mains
+from .settings import initialize
+from .settings import load_config as load_config
+from .settings import save_config as save_config
 
-config_dir = Path("data/bilifan")
-config_dir.mkdir(parents=True, exist_ok=True)
-CONFIG_PATH = config_dir / "config.yaml"
-if not Path().joinpath("data/bilifan/users.yaml").is_file():
-    logger.info("初始化配置文件")
-    shutil.copy2(
-        Path(__file__).parent.joinpath("users.yaml"),
-        Path().joinpath("data/bilifan/users.yaml"),
-    )
-if not CONFIG_PATH.exists():
-    # 创建一个空YAML文件
-    with CONFIG_PATH.open("w") as f:
-        yaml.dump({}, f)
-
-
-def load_config():
-    if not CONFIG_PATH.exists():
-        CONFIG_PATH.touch()
-        return {}
-
-    with CONFIG_PATH.open("r", encoding="utf-8") as f:
-        return yaml.safe_load(f) or {}
-
-
-def save_config(data):
-    with CONFIG_PATH.open("w", encoding="utf-8") as f:
-        yaml.safe_dump(data, f, allow_unicode=True, default_flow_style=False)
+initialize()
 
 
 async def auto_cup():
-
-    config = load_config()
+    try:
+        config = load_config()
+    except (OSError, ValueError):
+        logger.warning("订阅表读取失败，跳过本次任务")
+        return
+    from .main import read_yaml
+    from .settings import ROOT
+    import random
+    delay = (await read_yaml(ROOT)).get("RANDOM_DELAY", 0)
     count: dict = {}
     tasks = []
-
-    # 读取全局配置获取 RANDOM_DELAY
-    users_config = await read_yaml(Path().joinpath("data/bilifan"))
-    random_delay = users_config.get("RANDOM_DELAY", 0)
 
     for user_id, group_id in config.items():  # noqa: B007
         msg_path = Path(f"data/bilifan/{user_id}/login_info.txt")
         if msg_path.is_file():
-            # 如果配置了随机延时，则在启动任务前延时
-            if random_delay > 0:
-                import random
-
-                delay = random.randint(1, random_delay)
-                logger.info(f"{user_id} 将在 {delay} 秒后启动任务")
-                await asyncio.sleep(delay)
-
+            if delay > 0:
+                await asyncio.sleep(random.randint(1, delay))
             task = asyncio.create_task(mains(msg_path.parent))
             tasks.append((user_id, group_id, task))
         else:
@@ -67,13 +39,17 @@ async def auto_cup():
 
     messageList = []
     for user_id, group_id, task in tasks:
-        message = await task
+        try:
+            message = await task
+        except Exception as exc:
+            logger.warning(f"单项任务失败: {type(exc).__name__}")
+            continue
         messageList.append((user_id, group_id, message))
 
     for user_id, group_id, message in messageList:
         messageStr = "\n".join(message)
         logger.info(f"{user_id}用户自动刷牌子任务执行完成，{messageStr}")
-        if group_id.startswith("group"):
+        if group_id.startswith("group_") and len(group_id.split("_")) >= 2:
             group_num = group_id.split("_")[1]
             if group_num in count:
                 count[group_num] += 1
