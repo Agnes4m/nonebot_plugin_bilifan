@@ -27,6 +27,20 @@ def setUpModule():
 
 
 class LocalTests(unittest.IsolatedAsyncioTestCase):
+    async def test_public_stats(self):
+        from nonebot_plugin_bilifan import followers as f
+        from unittest.mock import AsyncMock
+        with patch.object(f, "fetch", AsyncMock(side_effect=[100,105,None])) as fetch:
+            await f.get("123")
+            assert (await f.get("123"))["count"] == 100
+            fetch.assert_awaited_once()
+            data=f.read()
+            data["counts"]["123"]["time"]=0
+            f.save(data)
+            row=await f.get("123")
+            assert "+5" in f.Panel([("123",row)]).text()
+            assert await f.get("456") is None
+
     async def test_config(self):
         from nonebot_plugin_bilifan import settings
 

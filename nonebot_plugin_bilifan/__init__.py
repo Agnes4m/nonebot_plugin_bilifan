@@ -245,9 +245,13 @@ async def configure_schedule():
     return trigger
 
 
-@driver.on_bot_connect
+from . import followers
+
+
+@driver.on_startup
 async def on_connect():
     if scheduler is not None:
+        scheduler.add_job(followers.notify, "interval", minutes=10, id="bilifan_milestones", replace_existing=True, max_instances=1, coalesce=True)
         try:
             await configure_schedule()
         except Exception as exc:

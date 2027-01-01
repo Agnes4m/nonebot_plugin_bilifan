@@ -154,3 +154,7 @@ Linux 推荐安装 fonts-noto-cjk，也可用环境变量 BILIFAN_FONT 指向本
 
 - [新 B 站粉丝牌助手 - XiaoMiku01](https://github.com/XiaoMiku01/fansMedalHelper) - 源代码来自于他
 - [新 B 站粉丝牌助手 - cyb233](https://github.com/cyb233/fansMedalHelper) - 改进代码来自于他
+
+### UP 主粉丝统计（OneBot V11）
+用 `B粉丝 123 456` 同时查询最多 5 个 UID，变化量以当地当天首次成功采样为基准。公开接口结果缓存 5 分钟，不使用登录凭据。
+`B粉丝 提醒 123 10000` 每 10 分钟检查一次，达到目标后在原会话提醒一次。`B粉丝 取消 123` 撤销自己的提醒。接口不可用时只显示缺失，不将错误计为掉粉。
